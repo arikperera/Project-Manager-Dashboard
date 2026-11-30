@@ -981,8 +981,17 @@ function getItemDeleteKey(item) {
 // clear the very tombstone that was just created — a real incident (Nomura/PSVAMB-145761,
 // 2026-08-09) that this per-key redesign closes, since each add/remove is now an
 // independent atomic KV operation with no shared list to race on.
+// In-memory tombstone cache with a 60-second TTL to avoid redundant network round-trips
+// during rapid actions (e.g. deleting an item and immediately saving the store).
+const _tombstoneCache = {};
+
 async function addKvTombstone(id, storeKey) {
   if (!id) return;
+  // Instantly update local tombstone cache
+  if (_tombstoneCache[storeKey]) {
+    _tombstoneCache[storeKey].ids.add(id);
+    _tombstoneCache[storeKey].ts = Date.now();
+  }
   try {
     await fetch(`${PROXY_BASE}/tombstone`, {
       method: 'POST',
@@ -992,11 +1001,33 @@ async function addKvTombstone(id, storeKey) {
   } catch {}
 }
 
+async function addKvTombstonesBatch(entries) {
+  if (!Array.isArray(entries) || !entries.length) return;
+  const now = Date.now();
+  entries.forEach(e => {
+    if (e.id && e.storeKey && _tombstoneCache[e.storeKey]) {
+      _tombstoneCache[e.storeKey].ids.add(e.id);
+      _tombstoneCache[e.storeKey].ts = now;
+    }
+  });
+  try {
+    await fetch(`${PROXY_BASE}/tombstones/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-KV-Secret': KV_SECRET },
+      body: JSON.stringify({ entries: entries.map(e => ({ id: e.id, storeKey: e.storeKey, ts: now })) }),
+    });
+  } catch {}
+}
+
 // Must be called before re-adding a previously-deleted item (restore from Closed
 // Projects/backup, Import, Add Project) — otherwise saveProjects/saveTasks strip it right
 // back out again since it still matches the tombstone that was recorded when it was deleted.
 async function removeKvTombstone(id, storeKey) {
   if (!id) return;
+  if (_tombstoneCache[storeKey]) {
+    _tombstoneCache[storeKey].ids.delete(id);
+    _tombstoneCache[storeKey].ts = Date.now();
+  }
   try {
     await fetch(`${PROXY_BASE}/tombstone`, {
       method: 'DELETE',
@@ -1007,13 +1038,22 @@ async function removeKvTombstone(id, storeKey) {
 }
 
 async function getKvTombstonesForStore(storeKey) {
+  const cached = _tombstoneCache[storeKey];
+  if (cached && (Date.now() - cached.ts < 60000)) {
+    return Array.from(cached.ids).map(id => ({ id, storeKey }));
+  }
   try {
     const res = await fetch(`${PROXY_BASE}/tombstones?storeKey=${encodeURIComponent(storeKey)}`, {
       headers: { Accept: 'application/json', 'X-KV-Secret': KV_SECRET },
     });
     if (!res.ok) return [];
     const data = await res.json();
-    return Array.isArray(data) ? data : [];
+    const list = Array.isArray(data) ? data : [];
+    _tombstoneCache[storeKey] = {
+      ids: new Set(list.map(t => t.id).filter(Boolean)),
+      ts: Date.now()
+    };
+    return list;
   } catch {
     return [];
   }
@@ -1124,15 +1164,20 @@ const LOG_EXCLUDED_FIELDS = new Set(['statusUpdatedAt', 'jira', 'id', 'statusTex
 //
 // Split into two phases so callers can overlap the second phase with their own data write
 // (see saveProjects etc.): buildSaveDiffEntry does the read this needs — either instant from
-// a fresh cache, or (only when that cache has gone stale, e.g. an edit modal left open past
+// a fresh cache or provided freshKvState, or (only when that cache has gone stale, e.g. an edit modal left open past
 // _KV_CACHE_MAX_AGE_MS) a real kvGet(storeKey) — and MUST complete before the save's own write
 // to that same key starts, or the two would race on that key exactly like the 2026-09-08
 // incident this comment describes. The actual log write (logActivity) reads nothing and is
 // safe to run concurrently with the save's data write.
-async function buildSaveDiffEntry(storeKey, storeLabel, afterArray, reason, preSaveSnapshot) {
+async function buildSaveDiffEntry(storeKey, storeLabel, afterArray, reason, preSaveSnapshot, freshKvState = null) {
   try {
-    const cached = preSaveSnapshot !== undefined ? preSaveSnapshot : _lastKnownKvState[storeKey];
-    const beforeArray = (cached && Date.now() - cached.ts < _KV_CACHE_MAX_AGE_MS) ? cached.value : await kvGet(storeKey);
+    let beforeArray = null;
+    if (Array.isArray(freshKvState)) {
+      beforeArray = freshKvState;
+    } else {
+      const cached = preSaveSnapshot !== undefined ? preSaveSnapshot : _lastKnownKvState[storeKey];
+      beforeArray = (cached && Date.now() - cached.ts < _KV_CACHE_MAX_AGE_MS) ? cached.value : await kvGet(storeKey);
+    }
     if (!Array.isArray(beforeArray)) return null;
     const beforeKeys = new Set(beforeArray.map(getItemDeleteKey).filter(Boolean));
     const afterKeys = new Set(afterArray.map(getItemDeleteKey).filter(Boolean));
@@ -1221,11 +1266,11 @@ async function saveTasks(reason, options = {}) {
   // The diff's own read must finish before the write below starts (racing both on the same
   // key is exactly the 2026-09-08 bug — see buildSaveDiffEntry's comment); only the resulting
   // log POST (reads nothing) can safely overlap with the real write.
-  const diffEntry = await buildSaveDiffEntry(TASKS_KEY, 'tasks', tasks, reason, preSaveSnapshot);
-  const [, ok] = await Promise.all([
-    diffEntry ? logActivity(diffEntry) : Promise.resolve(),
-    kvPutWithRetry(TASKS_KEY, tasks),
-  ]);
+  const diffEntry = await buildSaveDiffEntry(TASKS_KEY, 'tasks', tasks, reason, preSaveSnapshot, Array.isArray(fresh) ? fresh : null);
+  const ok = await kvPutWithRetry(TASKS_KEY, tasks);
+  if (diffEntry) {
+    logActivity(diffEntry).catch(e => console.warn('[ActivityLog] Task save log failed:', e));
+  }
   if (ok) {
     // Clear any pending deletes for tasks since KV is now up to date
     getPendingDeletes().filter(d => d.storeKey === TASKS_KEY)
@@ -1264,11 +1309,11 @@ async function saveClosedProjects(reason) {
   try { localStorage.setItem(CLOSED_PROJECTS_KEY, JSON.stringify(closedProjects)); } catch {}
   // See saveUsers above for why the diff's read must finish before the write starts, and
   // only the resulting log POST can run concurrently with it.
-  const diffEntry = await buildSaveDiffEntry(CLOSED_PROJECTS_KEY, 'closedProjects', closedProjects, reason, preSaveSnapshot);
-  const [, ok] = await Promise.all([
-    diffEntry ? logActivity(diffEntry) : Promise.resolve(),
-    kvPutWithRetry(CLOSED_PROJECTS_KEY, closedProjects),
-  ]);
+  const diffEntry = await buildSaveDiffEntry(CLOSED_PROJECTS_KEY, 'closedProjects', closedProjects, reason, preSaveSnapshot, Array.isArray(fresh) ? fresh : null);
+  const ok = await kvPutWithRetry(CLOSED_PROJECTS_KEY, closedProjects);
+  if (diffEntry) {
+    logActivity(diffEntry).catch(e => console.warn('[ActivityLog] Closed projects save log failed:', e));
+  }
   if (ok) {
     // Clear any pending deletes for closedProjects since KV is now up to date — same cleanup
     // saveProjects/saveTasks already do; missing here only meant a resolved pending-delete
@@ -1549,11 +1594,11 @@ async function saveBackups(reason) {
   try { localStorage.setItem(BACKUPS_KEY, JSON.stringify(backups)); } catch {}
   // See saveUsers above for why the diff's read must finish before the write starts, and
   // only the resulting log POST can run concurrently with it.
-  const diffEntry = await buildSaveDiffEntry(BACKUPS_KEY, 'backups', backups, reason, preSaveSnapshot);
-  const [, ok] = await Promise.all([
-    diffEntry ? logActivity(diffEntry) : Promise.resolve(),
-    kvPutWithRetry(BACKUPS_KEY, backups),
-  ]);
+  const diffEntry = await buildSaveDiffEntry(BACKUPS_KEY, 'backups', backups, reason, preSaveSnapshot, Array.isArray(fresh) ? fresh : null);
+  const ok = await kvPutWithRetry(BACKUPS_KEY, backups);
+  if (diffEntry) {
+    logActivity(diffEntry).catch(e => console.warn('[ActivityLog] Backups save log failed:', e));
+  }
   if (ok) {
     // Clear any pending deletes for backups since KV is now up to date — same cleanup
     // saveProjects/saveTasks already do; missing here only meant a resolved pending-delete
@@ -1880,7 +1925,8 @@ async function saveProjectsUnlocked(reason, options = {}) {
   // The diff's own read must finish before the write below starts (racing both on the same
   // key is exactly the 2026-09-08 bug — see buildSaveDiffEntry's comment); only the resulting
   // log POST (reads nothing) can safely happen after the real write.
-  const diffEntry = await buildSaveDiffEntry(STORAGE_KEY, 'projects', projects, reason, preSaveSnapshot);
+  // Passing fresh (already retrieved in parallel read above) eliminates redundant duplicate kvGet()!
+  const diffEntry = await buildSaveDiffEntry(STORAGE_KEY, 'projects', projects, reason, preSaveSnapshot, Array.isArray(fresh) ? fresh : null);
   const ok = await kvPutWithRetry(STORAGE_KEY, projects);
   if (ok) {
     getPendingDeletes().filter(d => d.storeKey === STORAGE_KEY)
@@ -2483,16 +2529,21 @@ function getJiraIssueKey(jira) {
   return pathMatch ? pathMatch[1] : '';
 }
 
-async function getJiraResolutionDate(issueKey) {
+async function getJiraResolutionDate(issueKey, timeoutMs = 1500) {
   if (!issueKey) return null;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${PROXY_BASE}/jira/issue/${issueKey}?fields=resolutiondate`, {
       headers: getJiraHeaders(),
+      signal: controller.signal,
     });
+    clearTimeout(timeoutId);
     if (!res.ok) return null;
     const data = await res.json();
     return data.fields?.resolutiondate || null;
   } catch {
+    clearTimeout(timeoutId);
     return null;
   }
 }
@@ -2598,7 +2649,54 @@ function applyFieldNames(names) {
     if (name === 'Region') cachedRegionFieldId = id;
     if (name === 'Vertical') cachedVerticalFieldId = id;
   }
+  try {
+    localStorage.setItem('cachedJiraFieldMap_v1', JSON.stringify({
+      cachedRiskReasonFieldId,
+      cachedVMForecastFieldId,
+      cachedProgressPctFieldId,
+      cachedEstHoursFieldId,
+      cachedRemEffortFieldId,
+      cachedActEffortFieldId,
+      cachedRiskRateFieldId,
+      cachedAccountNameFieldId,
+      cachedAccountOwnerFieldId,
+      cachedOppUrlFieldId,
+      cachedAccountUrlFieldId,
+      cachedAccountCsmFieldId,
+      cachedMrrFieldId,
+      cachedNrrFieldId,
+      cachedRegionFieldId,
+      cachedVerticalFieldId
+    }));
+  } catch {}
 }
+
+function restoreCachedJiraFieldNames() {
+  try {
+    const raw = localStorage.getItem('cachedJiraFieldMap_v1');
+    if (!raw) return;
+    const m = JSON.parse(raw);
+    if (m && typeof m === 'object') {
+      if (m.cachedRiskReasonFieldId) cachedRiskReasonFieldId = m.cachedRiskReasonFieldId;
+      if (m.cachedVMForecastFieldId) cachedVMForecastFieldId = m.cachedVMForecastFieldId;
+      if (m.cachedProgressPctFieldId) cachedProgressPctFieldId = m.cachedProgressPctFieldId;
+      if (m.cachedEstHoursFieldId) cachedEstHoursFieldId = m.cachedEstHoursFieldId;
+      if (m.cachedRemEffortFieldId) cachedRemEffortFieldId = m.cachedRemEffortFieldId;
+      if (m.cachedActEffortFieldId) cachedActEffortFieldId = m.cachedActEffortFieldId;
+      if (m.cachedRiskRateFieldId) cachedRiskRateFieldId = m.cachedRiskRateFieldId;
+      if (m.cachedAccountNameFieldId) cachedAccountNameFieldId = m.cachedAccountNameFieldId;
+      if (m.cachedAccountOwnerFieldId) cachedAccountOwnerFieldId = m.cachedAccountOwnerFieldId;
+      if (m.cachedOppUrlFieldId) cachedOppUrlFieldId = m.cachedOppUrlFieldId;
+      if (m.cachedAccountUrlFieldId) cachedAccountUrlFieldId = m.cachedAccountUrlFieldId;
+      if (m.cachedAccountCsmFieldId) cachedAccountCsmFieldId = m.cachedAccountCsmFieldId;
+      if (m.cachedMrrFieldId) cachedMrrFieldId = m.cachedMrrFieldId;
+      if (m.cachedNrrFieldId) cachedNrrFieldId = m.cachedNrrFieldId;
+      if (m.cachedRegionFieldId) cachedRegionFieldId = m.cachedRegionFieldId;
+      if (m.cachedVerticalFieldId) cachedVerticalFieldId = m.cachedVerticalFieldId;
+    }
+  } catch {}
+}
+restoreCachedJiraFieldNames();
 
 // Vertical -> Account Type derivation, shared by import, ongoing Jira sync, and the auto-add-
 // new-assignments poll — the single place this mapping is defined.

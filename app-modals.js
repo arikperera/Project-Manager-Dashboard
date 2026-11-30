@@ -1165,17 +1165,25 @@ deleteProjectBtn.addEventListener('click', async () => {
     tasks.splice(deleteProjectIndex, 1);
     if (deletedId) {
       addPendingDelete(deletedId, TASKS_KEY);
-      await addKvTombstone(deletedId, TASKS_KEY);
+      await Promise.all([
+        addKvTombstone(deletedId, TASKS_KEY),
+        saveTasks('manual-delete')
+      ]);
+    } else {
+      await saveTasks('manual-delete');
     }
-    await saveTasks('manual-delete');
   } else {
     const deletedKey = getItemDeleteKey(projects[deleteProjectIndex] || {});
     projects.splice(deleteProjectIndex, 1);
     if (deletedKey) {
       addPendingDelete(deletedKey, STORAGE_KEY);
-      await addKvTombstone(deletedKey, STORAGE_KEY);
+      await Promise.all([
+        addKvTombstone(deletedKey, STORAGE_KEY),
+        saveProjects('manual-delete')
+      ]);
+    } else {
+      await saveProjects('manual-delete');
     }
-    await saveProjects('manual-delete');
   }
   setButtonBusy(deleteProjectBtn, false);
   renderAll();
@@ -1227,14 +1235,19 @@ backupAndDeleteProjectBtn.addEventListener('click', async () => {
       tasks.splice(deleteProjectIndex, 1);
       if (deletedId) {
         addPendingDelete(deletedId, TASKS_KEY);
-        await measureStep('tombstoneMs', () => addKvTombstone(deletedId, TASKS_KEY));
+        await Promise.all([
+          measureStep('tombstoneMs', () => addKvTombstone(deletedId, TASKS_KEY)),
+          measureStep('activeStoreSaveMs', () => saveTasks('backup-and-delete'))
+        ]);
+      } else {
+        await measureStep('activeStoreSaveMs', () => saveTasks('backup-and-delete'));
       }
-      await measureStep('activeStoreSaveMs', () => saveTasks('backup-and-delete'));
     } else {
       const closedCopy = JSON.parse(JSON.stringify(projects[deleteProjectIndex]));
+      // Parallelize backup saving, Jira resolution date lookup, and closed projects refresh
       const [backupSaved, resolutionDate, freshClosed] = await Promise.all([
         measureStep('backupSaveMs', () => saveBackups('backup-and-delete')),
-        measureStep('jiraResolutionLookupMs', () => getJiraResolutionDate(getJiraIssueKey(closedCopy.jira))),
+        measureStep('jiraResolutionLookupMs', () => getJiraResolutionDate(getJiraIssueKey(closedCopy.jira), 1500)),
         measureStep('closedProjectsRefreshMs', () => kvGet(CLOSED_PROJECTS_KEY)),
       ]);
       if (!backupSaved) {
@@ -1261,9 +1274,13 @@ backupAndDeleteProjectBtn.addEventListener('click', async () => {
       projects.splice(deleteProjectIndex, 1);
       if (deletedKey) {
         addPendingDelete(deletedKey, STORAGE_KEY);
-        await measureStep('tombstoneMs', () => addKvTombstone(deletedKey, STORAGE_KEY));
+        await Promise.all([
+          measureStep('tombstoneMs', () => addKvTombstone(deletedKey, STORAGE_KEY)),
+          measureStep('activeStoreSaveMs', () => saveProjects('backup-and-delete'))
+        ]);
+      } else {
+        await measureStep('activeStoreSaveMs', () => saveProjects('backup-and-delete'));
       }
-      await measureStep('activeStoreSaveMs', () => saveProjects('backup-and-delete'));
     }
     completed = true;
   } catch (error) {

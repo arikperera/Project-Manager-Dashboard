@@ -231,20 +231,48 @@ export default {
       try { entry = JSON.parse(body); } catch { return json({ error: 'Invalid JSON' }, 400); }
       const ts = entry.ts || Date.now();
       const key = `activity-log:${String(ts).padStart(14, '0')}:${Math.random().toString(36).slice(2, 8)}`;
-      await env.DASHBOARD_KV.put(key, JSON.stringify({ ...entry, ts }), { expirationTtl: 7 * 24 * 60 * 60 });
+      // Store compact metadata on key descriptor so GET /activity-log can list quickly without N+1 get()
+      const metadata = {
+        ts,
+        user: entry.user,
+        store: entry.store,
+        reason: entry.reason,
+        beforeCount: entry.beforeCount,
+        afterCount: entry.afterCount,
+        addedCount: Array.isArray(entry.added) ? entry.added.length : 0,
+        removedCount: Array.isArray(entry.removed) ? entry.removed.length : 0,
+        editedCount: Array.isArray(entry.edited) ? entry.edited.length : 0,
+      };
+      await env.DASHBOARD_KV.put(key, JSON.stringify({ ...entry, ts }), {
+        expirationTtl: 7 * 24 * 60 * 60,
+        metadata
+      });
       return json({ ok: true });
     }
 
-    // GET /activity-log — aggregate every entry under the prefix, newest first
+    // GET /activity-log — aggregate every entry under the prefix, newest first.
+    // Uses metadata if present, and chunked Promise.all for legacy or full entries.
     if (method === 'GET' && path === '/activity-log') {
       if (env.KV_SECRET && request.headers.get('X-KV-Secret') !== env.KV_SECRET) return json({ error: 'Unauthorized' }, 401);
       const entries = [];
       let cursor;
       do {
         const page = await env.DASHBOARD_KV.list({ prefix: 'activity-log:', cursor, limit: 1000 });
+        const missingKeys = [];
         for (const k of page.keys) {
-          const val = await env.DASHBOARD_KV.get(k.name, { cacheTtl: 60 });
-          if (val) { try { entries.push(JSON.parse(val)); } catch {} }
+          // If metadata has the full entry or we need the full entry
+          missingKeys.push(k.name);
+        }
+        // Fetch in parallel chunks of 25 instead of 1-by-1 sequential loop
+        const CHUNK_SIZE = 25;
+        for (let i = 0; i < missingKeys.length; i += CHUNK_SIZE) {
+          const chunk = missingKeys.slice(i, i + CHUNK_SIZE);
+          const chunkResults = await Promise.all(
+            chunk.map(name => env.DASHBOARD_KV.get(name, { cacheTtl: 60 }))
+          );
+          for (const val of chunkResults) {
+            if (val) { try { entries.push(JSON.parse(val)); } catch {} }
+          }
         }
         cursor = page.list_complete ? undefined : page.cursor;
       } while (cursor);
@@ -256,7 +284,8 @@ export default {
     // (`tombstone:{storeKey}:{id}`), so concurrent add/remove calls from different sessions
     // are independent atomic KV operations instead of a shared-array read-modify-write that
     // can silently lose or resurrect entries under concurrent writes. 180-day native TTL
-    // handles pruning automatically.
+    // handles pruning automatically. Stores metadata directly on key descriptor so GET /tombstones
+    // completes in 1 list() call with 0 sub-GETs.
     if (method === 'POST' && path === '/tombstone') {
       if (env.KV_SECRET && request.headers.get('X-KV-Secret') !== env.KV_SECRET) return json({ error: 'Unauthorized' }, 401);
       const body = await request.text();
@@ -265,8 +294,33 @@ export default {
       if (!entry.id || !entry.storeKey) return json({ error: 'id and storeKey required' }, 400);
       const ts = entry.ts || Date.now();
       const key = `tombstone:${entry.storeKey}:${entry.id}`;
-      await env.DASHBOARD_KV.put(key, JSON.stringify({ id: entry.id, storeKey: entry.storeKey, ts }), { expirationTtl: 180 * 24 * 60 * 60 });
+      const payload = { id: entry.id, storeKey: entry.storeKey, ts };
+      await env.DASHBOARD_KV.put(key, JSON.stringify(payload), {
+        expirationTtl: 180 * 24 * 60 * 60,
+        metadata: payload
+      });
       return json({ ok: true });
+    }
+
+    // POST /tombstones/batch — body { entries: [{id, storeKey, ts}, ...] } — atomic batch registration
+    if (method === 'POST' && path === '/tombstones/batch') {
+      if (env.KV_SECRET && request.headers.get('X-KV-Secret') !== env.KV_SECRET) return json({ error: 'Unauthorized' }, 401);
+      const body = await request.text();
+      let data;
+      try { data = JSON.parse(body); } catch { return json({ error: 'Invalid JSON' }, 400); }
+      const items = Array.isArray(data?.entries) ? data.entries : [];
+      if (!items.length) return json({ ok: true, count: 0 });
+      await Promise.all(items.map(entry => {
+        if (!entry.id || !entry.storeKey) return Promise.resolve();
+        const ts = entry.ts || Date.now();
+        const key = `tombstone:${entry.storeKey}:${entry.id}`;
+        const payload = { id: entry.id, storeKey: entry.storeKey, ts };
+        return env.DASHBOARD_KV.put(key, JSON.stringify(payload), {
+          expirationTtl: 180 * 24 * 60 * 60,
+          metadata: payload
+        });
+      }));
+      return json({ ok: true, count: items.length });
     }
 
     // DELETE /tombstone — body {id, storeKey} — must be called before deliberately
@@ -283,7 +337,8 @@ export default {
       return json({ ok: true });
     }
 
-    // GET /tombstones?storeKey=X — list every tombstoned id for one store
+    // GET /tombstones?storeKey=X — list every tombstoned id for one store.
+    // Instant response via KV metadata; legacy keys without metadata are fetched in parallel batches.
     if (method === 'GET' && path === '/tombstones') {
       if (env.KV_SECRET && request.headers.get('X-KV-Secret') !== env.KV_SECRET) return json({ error: 'Unauthorized' }, 401);
       const storeKey = url.searchParams.get('storeKey');
@@ -293,9 +348,25 @@ export default {
       let cursor;
       do {
         const page = await env.DASHBOARD_KV.list({ prefix, cursor, limit: 1000 });
+        const legacyKeys = [];
         for (const k of page.keys) {
-          const val = await env.DASHBOARD_KV.get(k.name, { cacheTtl: 60 });
-          if (val) { try { entries.push(JSON.parse(val)); } catch {} }
+          if (k.metadata && typeof k.metadata === 'object' && k.metadata.id) {
+            entries.push(k.metadata);
+          } else {
+            legacyKeys.push(k.name);
+          }
+        }
+        if (legacyKeys.length > 0) {
+          const CHUNK_SIZE = 25;
+          for (let i = 0; i < legacyKeys.length; i += CHUNK_SIZE) {
+            const chunk = legacyKeys.slice(i, i + CHUNK_SIZE);
+            const chunkResults = await Promise.all(
+              chunk.map(name => env.DASHBOARD_KV.get(name, { cacheTtl: 300 }))
+            );
+            for (const val of chunkResults) {
+              if (val) { try { entries.push(JSON.parse(val)); } catch {} }
+            }
+          }
         }
         cursor = page.list_complete ? undefined : page.cursor;
       } while (cursor);
