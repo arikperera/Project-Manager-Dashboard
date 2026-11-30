@@ -72,8 +72,20 @@ function emailToDisplayName(email) {
 async function getCurrentUserName() {
   return emailToDisplayName(await getCurrentUserEmail());
 }
-const APP_VERSION = '1.18.20';
+const APP_VERSION = '1.18.21';
 const CHANGELOG = [
+  {
+    version: '1.18.21',
+    date: '2026-11-30',
+    features: [
+      'Performance: dramatic speedup for project updates, due date changes, and project deletions.',
+      'Worker Tombstones: eliminated sequential N+1 KV reads by storing and reading tombstone metadata directly in key descriptors.',
+      'Save Pipeline: eliminated redundant duplicate kvGet calls during project saves and edits.',
+      'Direct Delete & Backup Delete: parallelized independent network stages and tombstone writes.',
+      'Activity Log: non-blocking log ingestion so local UI updates never wait on logging network calls.',
+      'Jira Field IDs: cached field mapping metadata in localStorage for instant lookups.',
+    ]
+  },
   {
     version: '1.18.20',
     date: '2026-11-24',
