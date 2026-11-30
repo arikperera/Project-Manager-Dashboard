@@ -1,6 +1,5 @@
 const PROXY_BASE = 'https://pm-proxy.demo.qa.kaltura.ai';
 const KV_SECRET = 'HPZTjoBph4Cz9AMGwiSsYcJf086bdgRX';
-const PM_IDENTITY_BASE = 'https://pm-identity.demo.qa.kaltura.ai';
 
 // --- Per-User Jira Credentials & Headers ---
 function getJiraConfig() {
@@ -49,14 +48,15 @@ function getJiraHeaders(extraHeaders = {}) {
   return headers;
 }
 
-// Real logged-in user, read from the K-Vibe gate session cookie via pm-identity (a private
-// K-Vibe app, unlike the public pm-proxy — the cookie only reaches apps that are
-// password-gated). Cached per page load since it doesn't change mid-session.
+// Current user identity, resolved primarily from the user's configured Jira email (instant local lookup),
+// falling back to /me on pm-proxy (which checks the Cloudflare Access session cookie) if unconfigured.
 let _cachedCurrentUserEmail;
 async function getCurrentUserEmail() {
+  const jiraCfg = getJiraConfig();
+  if (jiraCfg.email) return jiraCfg.email;
   if (_cachedCurrentUserEmail !== undefined) return _cachedCurrentUserEmail;
   try {
-    const res = await fetch(`${PM_IDENTITY_BASE}/me`, { credentials: 'include' });
+    const res = await fetch(`${PROXY_BASE}/me`, { credentials: 'include' });
     const data = res.ok ? await res.json() : { email: null };
     _cachedCurrentUserEmail = data.email || null;
   } catch {
