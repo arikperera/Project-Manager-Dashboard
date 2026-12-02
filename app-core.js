@@ -72,8 +72,15 @@ function emailToDisplayName(email) {
 async function getCurrentUserName() {
   return emailToDisplayName(await getCurrentUserEmail());
 }
-const APP_VERSION = '1.18.21';
+const APP_VERSION = '1.18.22';
 const CHANGELOG = [
+  {
+    version: '1.18.22',
+    date: '2026-12-02',
+    features: [
+      'Fix: when a filtered PM no longer has any active projects or tasks (e.g. after reassigning an imported project to another PM), the PM filter automatically defaults to "All PMs" and updates saved filters instead of becoming blank with an empty dashboard.',
+    ]
+  },
   {
     version: '1.18.21',
     date: '2026-11-30',

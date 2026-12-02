@@ -371,7 +371,7 @@ function getFilteredProjects() {
 
   function matchItem(item) {
     const owner = item.manager || item.owner || '';
-    const matchesPm = selectedPm === 'All' || owner === selectedPm;
+    const matchesPm = !selectedPm || selectedPm === 'All' || owner === selectedPm;
     const matchesHealth = selectedHealth === 'All' || item.health === selectedHealth;
     const matchesDueMonth = !selectedDueMonth || (item.dueDate || '').startsWith(selectedDueMonth);
     const matchesAddedMonth = !selectedAddedMonth || (item.startDate || '').startsWith(selectedAddedMonth);
@@ -517,7 +517,14 @@ function renderSelect() {
   ])].sort();
   const currentPm = pmFilter.value;
   pmFilter.innerHTML = ['<option value="All">All PMs</option>', ...uniqueManagers.map((manager) => `<option value="${manager}">${manager}</option>`)].join('');
-  pmFilter.value = currentPm;
+  if (uniqueManagers.includes(currentPm)) {
+    pmFilter.value = currentPm;
+  } else {
+    pmFilter.value = 'All';
+    if (currentPm && currentPm !== 'All') {
+      saveFilters();
+    }
+  }
 
   const currentRegion = regionFilter.value;
   // (no innerHTML rebuild needed — regionFilter is static HTML)
@@ -1335,8 +1342,8 @@ function closeCustomersModal() {
 }
 
 function renderAll() {
-  renderTable();
   renderSelect();
+  renderTable();
   renderSummary();
   renderRiskList();
 }
